@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "project-intelligence-hub-dev"
+resolve_s3 = true
+s3_prefix = "project-intelligence-hub-dev"
+region = "ap-southeast-2"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "StageName=\"dev\" AllowedOrigin=\"http://localhost:5173\" AdminUserIds=\"\""
+image_repositories = []
+
+[default.global.parameters]
+region = "ap-southeast-2"

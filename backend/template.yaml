@@ -1,0 +1,287 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Cost-conscious serverless foundation for Cloudwork Hub (not deployed).
+
+Parameters:
+  StageName:
+    Type: String
+    Default: dev
+    AllowedPattern: '^[a-zA-Z0-9_-]+$'
+    Description: API Gateway stage name.
+  AllowedOrigin:
+    Type: String
+    Default: http://localhost:5173
+    Description: Exact frontend origin allowed to call the HTTP API.
+  AdminUserIds:
+    Type: String
+    Default: ''
+    Description: Comma-separated Cognito subject IDs allowed to administer the workspace catalog.
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Handler: src/handlers/api.handler
+    CodeUri: .
+    MemorySize: 128
+    Timeout: 10
+    Environment:
+      Variables:
+        HUB_TABLE_NAME: !Ref HubTable
+        TASK_ATTACHMENTS_BUCKET: !Ref TaskAttachmentsBucket
+        DB_ADAPTER: dynamodb
+        COGNITO_USER_POOL_ID: !Ref HubUserPool
+        COGNITO_CLIENT_ID: !Ref HubUserPoolClient
+        COGNITO_ISSUER: !Sub https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${HubUserPool}
+        ADMIN_USER_IDS: !Ref AdminUserIds
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+Resources:
+  HubHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref StageName
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - content-type
+          - authorization
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            JwtConfiguration:
+              Audience:
+                - !Ref HubUserPoolClient
+              Issuer: !Sub https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${HubUserPool}
+            IdentitySource: $request.header.Authorization
+
+  HubTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  TaskAttachmentsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - !Ref AllowedOrigin
+            AllowedMethods:
+              - PUT
+            AllowedHeaders:
+              - content-type
+              - content-length
+              - x-amz-meta-original-filename-b64
+            ExposedHeaders:
+              - ETag
+            MaxAge: 300
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpirePendingTaskAttachments
+            Status: Enabled
+            Prefix: pending/
+            ExpirationInDays: 1
+
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-api
+      RetentionInDays: 7
+
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: HubTableAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:TransactWriteItems
+                Resource:
+                  - !GetAtt HubTable.Arn
+                  - !Sub ${HubTable.Arn}/index/GSI1
+        - PolicyName: TaskAttachmentObjectAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource: !Sub ${TaskAttachmentsBucket.Arn}/*
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt TaskAttachmentsBucket.Arn
+        - PolicyName: WriteFunctionLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub ${ApiFunctionLogGroup.Arn}:*
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - ApiFunctionLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-api
+      Role: !GetAtt ApiFunctionRole.Arn
+      ReservedConcurrentExecutions: 5
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HubHttpApi
+            Path: /{proxy+}
+            Method: ANY
+        ApiRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HubHttpApi
+            Path: /
+            Method: ANY
+        OptionsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HubHttpApi
+            Path: /{proxy+}
+            Method: OPTIONS
+            Auth:
+              Authorizer: NONE
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HubHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+  HubUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AWS::StackName}-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  HubUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${AWS::StackName}-web
+      UserPoolId: !Ref HubUserPool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        RefreshToken: days
+
+  HubAdministrators:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: hub-admins
+      Description: Users authorized to administer the workspace catalog.
+      UserPoolId: !Ref HubUserPool
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API base URL.
+    Value: !Sub https://${HubHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}/
+  HubTableName:
+    Description: DynamoDB table for application entities.
+    Value: !Ref HubTable
+  TaskAttachmentsBucketName:
+    Description: Private S3 bucket for task attachment objects.
+    Value: !Ref TaskAttachmentsBucket
+  UserPoolId:
+    Description: Cognito User Pool ID.
+    Value: !Ref HubUserPool
+  UserPoolClientId:
+    Description: Public Cognito app client ID.
+    Value: !Ref HubUserPoolClient
